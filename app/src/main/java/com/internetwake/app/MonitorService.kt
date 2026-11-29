@@ -16,6 +16,8 @@ import java.net.URL
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.Executors
 import java.util.concurrent.Callable
+import java.util.concurrent.ExecutorCompletionService
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.ConcurrentLinkedQueue
 import kotlin.concurrent.thread
 
@@ -171,13 +173,16 @@ class MonitorService : Service() {
     } else {
      log("Резервный пул содержит меньше 10 серверов. Запущено его пополнение в фоне.")
     }
-    val sourceExecutor = Executors.newFixedThreadPool(2)
+    // LibreSpeed, Ookla and the emergency list run as independent sources.
+    val sourceExecutor = Executors.newFixedThreadPool(3)
     val remoteFuture = sourceExecutor.submit(Callable { loadServers() })
+    val ooklaFuture = sourceExecutor.submit(Callable { loadOoklaServers() })
     val emergencyFuture = sourceExecutor.submit(Callable { fallback })
-    val remoteCandidates = try { remoteFuture.get() } catch (_: Exception) { emptyList<Server>() }
-    val emergencyCandidates = try { emergencyFuture.get() } catch (_: Exception) { emptyList<Server>() }
+    val remoteCandidates = try { remoteFuture.get(5, TimeUnit.SECONDS) } catch (_: Exception) { emptyList<Server>() }
+    val ooklaCandidates = try { ooklaFuture.get(5, TimeUnit.SECONDS) } catch (_: Exception) { emptyList<Server>() }
+    val emergencyCandidates = try { emergencyFuture.get(1, TimeUnit.SECONDS) } catch (_: Exception) { fallback }
     sourceExecutor.shutdownNow()
-    val alternatives = (remoteCandidates + emergencyCandidates + pool)
+    val alternatives = (remoteCandidates + ooklaCandidates + emergencyCandidates + pool)
      .distinct().filterNot { it in excluded }
     if (alternatives.isEmpty()) return@thread
     val found = probeAll(alternatives, 12).sortedBy { it.second }
@@ -194,16 +199,23 @@ class MonitorService : Service() {
  private fun probeAll(servers: List<Server>, maxParallel: Int = 20): List<Pair<Server, Long>> {
   if (servers.isEmpty()) return emptyList()
   val executor = Executors.newFixedThreadPool(minOf(servers.size, maxParallel.coerceAtLeast(1)))
+  val completion = ExecutorCompletionService<Pair<Server, Long>?>(executor)
   return try {
-   val tasks = servers.map { server -> executor.submit(Callable { probe(server)?.let { server to it } }) }
+   servers.forEach { server -> completion.submit(Callable { probe(server)?.let { server to it } }) }
    val results = mutableListOf<Pair<Server, Long>>()
-   for (task in tasks) {
-    if (Thread.currentThread().isInterrupted) break
+   // Consume responses in completion order, not server-list order.
+   val deadline = SystemClock.elapsedRealtime() + 5000L
+   repeat(servers.size) {
+    if (Thread.currentThread().isInterrupted) return@repeat
+    val remaining = deadline - SystemClock.elapsedRealtime()
+    if (remaining <= 0L) return@repeat
     try {
-     task.get()?.let { results.add(it) }
+     val completed = completion.poll(remaining, TimeUnit.MILLISECONDS) ?: return@repeat
+     completed.get()?.let { results.add(it) }
+     if (results.size >= 20) return@repeat
     } catch (_: InterruptedException) {
      Thread.currentThread().interrupt()
-     break
+     return@repeat
     } catch (_: Exception) { }
    }
    results
@@ -226,6 +238,39 @@ class MonitorService : Service() {
    if (out.isEmpty()) fallback else out
   } catch (_: Exception) { log("Используем резервный список серверов."); fallback }
  }
+ private fun loadOoklaServers(): List<Server> {
+  return try {
+   val connection = URL("https://www.speedtest.net/api/js/servers?search=Ukraine&limit=30").openConnection() as HttpURLConnection
+   connection.connectTimeout = 3000
+   connection.readTimeout = 3000
+   connection.setRequestProperty("User-Agent", "InternetWakeLite/2.5.3")
+   val array = JSONArray(connection.inputStream.bufferedReader().use { it.readText() })
+   connection.disconnect()
+   val found = mutableListOf<Server>()
+   for (i in 0 until array.length()) {
+    val item = array.optJSONObject(i) ?: continue
+    val endpoint = item.optString("url")
+    if (endpoint.isBlank()) continue
+    try {
+     val parsed = URL(endpoint)
+     val directory = parsed.path.substringBeforeLast('/', "")
+     if (directory.isBlank()) continue
+     val base = parsed.protocol + "://" + parsed.authority + directory
+     val city = item.optString("name").ifBlank { "Ookla server" }
+     val sponsor = item.optString("sponsor")
+     val country = item.optString("country")
+     val label = listOf(sponsor, city, country).filter { it.isNotBlank() }.distinct().joinToString(" • ")
+     // Candidates are accepted only if their latency.txt endpoint responds successfully.
+     found.add(Server("Ookla: " + label, base, "latency.txt"))
+    } catch (_: Exception) { }
+   }
+   log("Ookla: получено кандидатов " + found.size + ".")
+   found
+  } catch (_: Exception) {
+   log("Ookla: источник списка временно недоступен.")
+   emptyList()
+  }
+ }
  private fun probe(s: Server): Long? {
   var conn: HttpURLConnection? = null
   return try {
@@ -233,7 +278,7 @@ class MonitorService : Service() {
    val url = URL(URL(base), s.path).toString() + "?wake=${System.nanoTime()}"
    val start = System.nanoTime()
    conn = URL(url).openConnection() as HttpURLConnection
-   conn.requestMethod = "GET"; conn.connectTimeout = 4500; conn.readTimeout = 4500; conn.useCaches = false
+   conn.requestMethod = "GET"; conn.connectTimeout = 2500; conn.readTimeout = 2500; conn.useCaches = false
    conn.setRequestProperty("Cache-Control", "no-cache")
    val code = conn.responseCode
    // A server is available only when its ping endpoint returns a successful
