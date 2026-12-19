@@ -16,8 +16,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 class MainActivity : Activity() {
-    private data class NoteRow(var left: String = "", var right: String = "", var green: Boolean = false)
+    private data class NoteRow(var left: String = "", var right: String = "", var green: Boolean = false, var order: Long = 0L)
     private val rows = mutableListOf<NoteRow>()
+    private var nextOrder = 0L
     private lateinit var rowsContainer: LinearLayout
     private val prefs by lazy { getSharedPreferences("notes", MODE_PRIVATE) }
     private val red = Color.rgb(255, 205, 205)
@@ -51,7 +52,7 @@ class MainActivity : Activity() {
             text = "+ Добавить строку"
             textSize = 17f
             setOnClickListener {
-                val item = NoteRow()
+                val item = NoteRow(order = nextOrder++)
                 rows.add(item)
                 renderRows()
                 editRow(item, isNew = true)
@@ -136,15 +137,27 @@ class MainActivity : Activity() {
     }
 
     private fun sortRows() {
-        // Красные (неотмеченные зелёным) заполненные строки — сверху,
-        // зелёные — ниже, пустые строки — в самом низу.
-        rows.sortBy { item ->
-            when {
-                item.left.isBlank() && item.right.isBlank() -> 2
-                item.green -> 1
-                else -> 0
-            }
-        }
+        // Красные — сверху в порядке первоначального добавления.
+        // Зелёные — ниже по числу из левой ячейки; при равенстве сохраняем порядок добавления.
+        // Пустые строки остаются в самом низу.
+        fun numberOf(item: NoteRow): Long? =
+            Regex("\d+").find(item.left)?.value?.toLongOrNull()
+
+        rows.sortWith(
+            compareBy<NoteRow> { item ->
+                when {
+                    item.left.isBlank() && item.right.isBlank() -> 2
+                    item.green -> 1
+                    else -> 0
+                }
+            }.thenBy { item ->
+                when {
+                    item.left.isBlank() && item.right.isBlank() -> Long.MAX_VALUE
+                    item.green -> numberOf(item) ?: Long.MAX_VALUE
+                    else -> item.order
+                }
+            }.thenBy { it.order }
+        )
     }
 
     private fun saveRows() {
@@ -152,7 +165,7 @@ class MainActivity : Activity() {
         val array = JSONArray()
         rows.forEach { item ->
             array.put(JSONObject().apply {
-                put("left", item.left); put("right", item.right); put("green", item.green)
+                put("left", item.left); put("right", item.right); put("green", item.green); put("order", item.order)
             })
         }
         prefs.edit().putString("rows", array.toString()).apply()
@@ -165,8 +178,10 @@ class MainActivity : Activity() {
             val array = JSONArray(saved)
             for (i in 0 until array.length()) {
                 val obj = array.getJSONObject(i)
-                rows.add(NoteRow(obj.optString("left"), obj.optString("right"), obj.optBoolean("green", false)))
+                val order = obj.optLong("order", i.toLong())
+                rows.add(NoteRow(obj.optString("left"), obj.optString("right"), obj.optBoolean("green", false), order))
             }
+            nextOrder = (rows.maxOfOrNull { it.order } ?: -1L) + 1L
         } catch (_: Exception) { rows.clear() }
     }
 
