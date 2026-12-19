@@ -141,7 +141,7 @@ class MainActivity : Activity() {
         // Зелёные — ниже по числу из левой ячейки; при равенстве сохраняем порядок добавления.
         // Пустые строки остаются в самом низу.
         fun numberOf(item: NoteRow): Long? =
-            Regex("\d+").find(item.left)?.value?.toLongOrNull()
+            Regex("\\d+").find(item.left)?.value?.toLongOrNull()
 
         rows.sortWith(
             compareBy<NoteRow> { item ->
