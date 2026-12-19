@@ -64,6 +64,7 @@ class MainActivity : Activity() {
     }
 
     private fun renderRows() {
+        sortRows()
         rowsContainer.removeAllViews()
         rows.forEach { item ->
             val rowView = LinearLayout(this).apply {
@@ -134,7 +135,20 @@ class MainActivity : Activity() {
         dialog.show()
     }
 
+    private fun sortRows() {
+        // Красные (неотмеченные зелёным) заполненные строки — сверху,
+        // зелёные — ниже, пустые строки — в самом низу.
+        rows.sortBy { item ->
+            when {
+                item.left.isBlank() && item.right.isBlank() -> 2
+                item.green -> 1
+                else -> 0
+            }
+        }
+    }
+
     private fun saveRows() {
+        sortRows()
         val array = JSONArray()
         rows.forEach { item ->
             array.put(JSONObject().apply {
